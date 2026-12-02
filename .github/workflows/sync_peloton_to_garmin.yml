@@ -29,6 +29,10 @@ on:
         description: "Keep the converted FIT files as a downloadable artifact"
         type: boolean
         default: false
+      mergeDryRun:
+        description: "Merge step: only report what it would merge, change nothing"
+        type: boolean
+        default: false
   schedule:
     - cron: '0 1 * * *'
 
@@ -49,6 +53,11 @@ jobs:
     name: 🔄 Sync
     runs-on: ubuntu-latest
     steps:
+
+    - name: 📥 Get the merge scripts
+      uses: actions/checkout@v4
+      with:
+        sparse-checkout: scripts
 
     - name: 🔑 Check secrets
       env:
@@ -94,14 +103,13 @@ jobs:
       env:
         SERVICE_TICKET: ${{ github.event.inputs.garminServiceTicket }}
         WORKOUTS: ${{ github.event.inputs.workoutsToDownload || 5 }}
-        SAVE_LOCAL: ${{ github.event.inputs.saveLocalCopy || false }}
       run: |
         cat > "$P2G_DIR/configuration.local.json" <<EOT
         {
           "App": { "EnablePolling": false, "CheckForUpdates": true, "CloseConsoleOnFinish": true },
           "Format": {
             "Fit": true, "Json": false, "Tcx": false,
-            "SaveLocalCopy": ${SAVE_LOCAL},
+            "SaveLocalCopy": true,
             "IncludeTimeInHRZones": false, "IncludeTimeInPowerZones": false,
             "StackedWorkouts": { "AutomaticallyStackWorkouts": false, "MaxAllowedGapSeconds": 300 }
           },
@@ -143,6 +151,16 @@ jobs:
           sed -i 's/"ServiceTicket": "[^"]*"/"ServiceTicket": ""/' "$P2G_DIR/configuration.local.json"
         fi
         p2g "$P2G_DIR/sync.log"
+
+    # Combine each Peloton class with the watch/band recording of the same workout
+    # into a single Garmin activity (see scripts/merge_peloton.py).
+    - name: 🔗 Merge Peloton classes with Garmin device recordings
+      id: merge
+      if: ${{ !cancelled() && hashFiles('p2g/sync.log') != '' }}
+      run: |
+        sudo chmod -R a+rwX "$P2G_DIR"
+        python3 scripts/merge_peloton.py --data "$P2G_DIR/data" --peloton-fit-dir "$P2G_DIR/output" \
+          ${{ github.event.inputs.mergeDryRun == 'true' && '--dry-run' || '' }}
 
     # Save the (possibly refreshed) Garmin login for the next run, encrypted.
     # This runs even if the sync check below fails, so a good token is never lost.
