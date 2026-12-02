@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """Merge each Peloton class with the Garmin device recording of the same workout.
 
-Runs after P2G has uploaded the Peloton workouts. For every Peloton FIT that P2G
-produced, it looks in Garmin Connect for an activity recorded by a Garmin device
-(watch or band) that overlaps the class. If it finds one it:
+Runs after P2G has downloaded and converted the Peloton workouts (P2G itself no
+longer uploads them, except during a monthly service-ticket sign-in). For every
+Peloton FIT, it looks in Garmin Connect for an activity recorded by a Garmin
+device (watch or band) that overlaps the class. If it finds one it:
 
   1. downloads the device's original FIT,
   2. merges the Peloton data into it (see fitmerge.py),
   3. uploads the merged file and gives it the Peloton class title,
-  4. deletes the device-only activity and P2G's Peloton-only copy.
+  4. deletes the device-only activity and any Peloton-only copy.
+
+If there's no device recording, the Peloton workout is uploaded on its own (once),
+and merged later if a device recording turns up while the class is still among
+the recent workouts the sync downloads.
 
 Progress is kept in <data>/merge_state.json so each class is merged once, and
 any Peloton-only copy that P2G re-uploads later is removed. The device's
@@ -66,44 +71,107 @@ def _p2g_decrypt(b64):
     return out.stdout.decode("utf-8")
 
 
-def load_access_token(data_dir):
-    # P2G names it GarminDbDb.json (DbBase appends "Db"); accept either spelling
-    paths = sorted(glob.glob(os.path.join(data_dir, "GarminDb*.json")))
-    if not paths:
-        raise RuntimeError(f"No Garmin login file in {data_dir} ({os.listdir(data_dir)}).")
-    with open(paths[0]) as fh:
-        db = json.load(fh)
+def _p2g_encrypt(text):
+    out = subprocess.run(["openssl", "enc", "-aes-256-cbc", "-K", P2G_KEY, "-iv", P2G_IV],
+                         input=text.encode("utf-8"), capture_output=True, check=True)
+    return base64.b64encode(out.stdout).decode()
 
-    def walk(o):
+
+def _set_ci(d, key, value):
+    for k in list(d):
+        if k.lower() == key.lower():
+            d[k] = value
+            return
+    d[key] = value
+
+
+class TokenStore:
+    """P2G's saved Garmin login (GarminDbDb.json). Refreshes it when Garmin says it expired."""
+
+    def __init__(self, data_dir):
+        paths = sorted(glob.glob(os.path.join(data_dir, "GarminDb*.json")))  # P2G names it GarminDbDb.json
+        if not paths:
+            raise RuntimeError(f"No Garmin login file in {data_dir}. Run the sync with a service ticket first.")
+        self.path = paths[0]
+        with open(self.path) as fh:
+            self.db = json.load(fh)
+        self.holder, self.key = self._locate(self.db)
+        if self.holder is None:
+            raise RuntimeError("No Garmin login found in P2G's data folder. Run the sync with a service ticket first.")
+        self.session = json.loads(_p2g_decrypt(self.holder[self.key]))
+        slots = _ci(self.session, "TokenSlots") or []
+        if not slots:
+            raise RuntimeError("P2G's Garmin login is empty. Run the sync with a service ticket.")
+        self.slot = slots[0]
+        self.token = _ci(self.slot, "Token")
+
+    @staticmethod
+    def _locate(o):
         if isinstance(o, dict):
             for k, v in o.items():
                 if k.lower() == "nativeoauth2session" and isinstance(v, str) and v:
-                    yield v
-                else:
-                    yield from walk(v)
+                    return o, k
+                h, key = TokenStore._locate(v)
+                if h is not None:
+                    return h, key
         elif isinstance(o, list):
             for v in o:
-                yield from walk(v)
+                h, key = TokenStore._locate(v)
+                if h is not None:
+                    return h, key
+        return None, None
 
-    for enc in walk(db):
-        session = json.loads(_p2g_decrypt(enc))
-        slots = _ci(session, "TokenSlots") or []
-        if slots:
-            token = _ci(slots[0], "Token")
-            return _ci(token, "Access_Token")
-    raise RuntimeError("No Garmin login found in P2G's data folder. Run the sync with a service ticket first.")
+    @property
+    def access_token(self):
+        return _ci(self.token, "Access_Token")
+
+    def refresh(self):
+        client_id = _ci(self.slot, "ClientId")
+        refresh_token = _ci(self.token, "Refresh_Token")
+        basic = base64.b64encode(f"{client_id}:".encode()).decode()
+        body = urllib.parse.urlencode({"grant_type": "refresh_token", "client_id": client_id,
+                                       "refresh_token": refresh_token}).encode()
+        req = urllib.request.Request("https://diauth.garmin.com/di-oauth2-service/oauth/token", data=body, method="POST", headers={
+            "Authorization": f"Basic {basic}", "Content-Type": "application/x-www-form-urlencoded",
+            "User-Agent": "GCM-Android-5.23",
+            "x-garmin-user-agent": "com.garmin.android.apps.connectmobile/5.23; ; Google/sdk_gphone64_arm64/google; Android/33; Dalvik/2.1.0",
+            "x-garmin-paired-app-version": "10861", "x-garmin-client-platform": "Android",
+            "x-app-ver": "10861", "x-lang": "en", "x-gcexperience": "GC5"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                new = json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"Garmin login expired and could not be renewed (HTTP {e.code}). "
+                               "Run the workflow with a new service ticket.") from None
+        now = datetime.now().astimezone()
+        _set_ci(self.token, "Access_Token", new["access_token"])
+        if new.get("refresh_token"):
+            _set_ci(self.token, "Refresh_Token", new["refresh_token"])
+        for src, dst in (("expires_in", "Expires_In"), ("refresh_token_expires_in", "Refresh_Token_Expires_In")):
+            if new.get(src) is not None:
+                _set_ci(self.token, dst, new[src])
+        if new.get("expires_in"):
+            _set_ci(self.token, "ExpiresAt", (now + timedelta(seconds=new["expires_in"])).isoformat())
+        if new.get("refresh_token_expires_in"):
+            _set_ci(self.token, "RefreshTokenExpiresAt",
+                    (now + timedelta(seconds=new["refresh_token_expires_in"])).isoformat())
+        self.holder[self.key] = _p2g_encrypt(json.dumps(self.session))
+        with open(self.path, "w") as fh:
+            json.dump(self.db, fh, indent=2)
+        log("🔑 Renewed the saved Garmin login.")
 
 
 # ------------------------------------------------------------ garmin API --
 class Garmin:
-    def __init__(self, token):
-        self.token = token
+    def __init__(self, store):
+        self.store = store
+        self.refreshed = False
 
     def _req(self, method, path, body=None, headers=None, raw=False):
-        h = {"Authorization": f"Bearer {self.token}", "User-Agent": UA, "NK": "NT",
-             "origin": "https://sso.garmin.com"}
-        h.update(headers or {})
         for attempt in range(4):
+            h = {"Authorization": f"Bearer {self.store.access_token}", "User-Agent": UA, "NK": "NT",
+                 "origin": "https://sso.garmin.com"}
+            h.update(headers or {})
             req = urllib.request.Request(API + path, data=body, headers=h, method=method)
             try:
                 with urllib.request.urlopen(req, timeout=60) as resp:
@@ -112,6 +180,10 @@ class Garmin:
                         return data
                     return json.loads(data) if data else None
             except urllib.error.HTTPError as e:
+                if e.code == 401 and not self.refreshed:
+                    self.refreshed = True
+                    self.store.refresh()
+                    continue
                 if e.code == 429 and attempt < 3:
                     time.sleep(10 * (attempt + 1))
                     continue
@@ -191,6 +263,18 @@ def save_state(data_dir, state):
         json.dump(state, fh, indent=1, sort_keys=True)
 
 
+def upload_and_find(garmin, filename, content, when, pstart, exclude):
+    new_id = garmin.upload_fit(filename, content)
+    if new_id:
+        return new_id
+    for _ in range(10):  # Garmin sometimes processes uploads in the background
+        time.sleep(6)
+        for a in garmin.activities(when.strftime("%Y-%m-%d"), when.strftime("%Y-%m-%d")):
+            if abs(gmt_to_unix(a["startTimeGMT"]) - pstart) <= 5 and a["activityId"] not in exclude:
+                return a["activityId"]
+    return None
+
+
 # ------------------------------------------------------------------ main --
 def main():
     ap = argparse.ArgumentParser()
@@ -204,7 +288,7 @@ def main():
         log("No Peloton FIT files from this sync; nothing to merge.")
         return 0
 
-    garmin = Garmin(load_access_token(args.data))
+    garmin = Garmin(TokenStore(args.data))
     state = load_state(args.data)
     backups = os.path.join(args.data, "merge_backups")
     os.makedirs(backups, exist_ok=True)
@@ -224,48 +308,73 @@ def main():
         acts = garmin.activities((when - timedelta(days=1)).strftime("%Y-%m-%d"),
                                  (when + timedelta(days=1)).strftime("%Y-%m-%d"))
 
-        # P2G's Peloton-only copies: start with the class and carry its title
-        p2g_copies = [a for a in acts
-                      if abs(gmt_to_unix(a["startTimeGMT"]) - pstart) <= SAME_START_SECONDS
-                      and norm(a.get("activityName")) == norm(file_title)]
-        title = p2g_copies[0]["activityName"] if p2g_copies else file_title
-        done = state.get(workout_id)
+        # Activities that are this class: P2G's Peloton-only uploads (and our own
+        # earlier merge) start with the class and carry its title.
+        copies = [a for a in acts
+                  if abs(gmt_to_unix(a["startTimeGMT"]) - pstart) <= SAME_START_SECONDS
+                  and norm(a.get("activityName")) == norm(file_title)]
+        title = copies[0]["activityName"] if copies else file_title
+        rec = state.get(workout_id) or {}
+        keeper = rec.get("activity_id") or rec.get("merged_activity_id")
+        if keeper not in {a["activityId"] for a in acts}:
+            keeper = None  # deleted in Garmin Connect, or never recorded
 
-        if done and done.get("status") == "merged":
-            extra = [a for a in p2g_copies if a["activityId"] != done.get("merged_activity_id")]
-            for a in extra:
-                log(f"🧹 {title}: removing a re-uploaded Peloton-only copy ({a['activityId']}).")
-                if not args.dry_run:
-                    garmin.delete(a["activityId"])
+        def tidy(keep_id):
+            for a in copies:
+                if a["activityId"] != keep_id:
+                    log(f"🧹 {title}: removing an extra Peloton-only copy ({a['activityId']}).")
+                    if not args.dry_run:
+                        garmin.delete(a["activityId"])
+
+        if rec.get("status") == "merged" and keeper:
+            tidy(keeper)
             continue
 
-        # Device recordings overlapping the class (not P2G's copy, not a previous merge)
+        # Device recordings overlapping the class (not a copy of the class itself)
         candidates = []
+        copy_ids = {a["activityId"] for a in copies}
         for a in acts:
-            if a in p2g_copies:
+            if a["activityId"] in copy_ids:
                 continue
-            s, e = span(a)
-            overlap = min(e, pend) - max(s, pstart)
+            s_, e_ = span(a)
+            overlap = min(e_, pend) - max(s_, pstart)
             # must cover most of the class, and the class most of it (so a long
             # device session spanning several classes is never merged into one)
             if (overlap > 0 and overlap >= MIN_OVERLAP * (pend - pstart)
-                    and overlap >= MIN_OVERLAP * max(e - s, 1)):
+                    and overlap >= MIN_OVERLAP * max(e_ - s_, 1)):
                 candidates.append((overlap, a))
-        if not candidates:
-            log(f"… {title}: no Garmin device recording found for this class yet; leaving the Peloton copy.")
-            continue
-        candidates.sort(key=lambda x: -x[0])
-        device = candidates[0][1]
-        dev_id = device["activityId"]
-        log(f"🔗 {title}: merging with '{device.get('activityName')}' ({dev_id}).")
 
         try:
+            if not candidates:
+                if keeper:
+                    tidy(keeper)
+                    continue
+                if copies:
+                    keep = copies[0]["activityId"]
+                    tidy(keep)
+                    state[workout_id] = {"status": "uploaded", "activity_id": keep, "title": title}
+                    save_state(args.data, state)
+                    log(f"… {title}: no Garmin device recording found (yet); keeping the Peloton-only activity.")
+                    continue
+                log(f"⬆ {title}: no Garmin device recording found (yet); uploading the Peloton workout on its own.")
+                if args.dry_run:
+                    continue
+                new_id = upload_and_find(garmin, f"{workout_id}.fit", open(path, "rb").read(), when, pstart, set())
+                if new_id:
+                    garmin.rename(new_id, title)
+                state[workout_id] = {"status": "uploaded", "activity_id": new_id, "title": title}
+                save_state(args.data, state)
+                continue
+
+            candidates.sort(key=lambda x: -x[0])
+            device = candidates[0][1]
+            dev_id = device["activityId"]
+            log(f"🔗 {title}: merging with '{device.get('activityName')}' ({dev_id}).")
             dev_raw = garmin.download_fit(dev_id)
             with open(os.path.join(backups, f"{dev_id}_{workout_id}.fit"), "wb") as fh:
                 fh.write(dev_raw)
             before = fitmerge.describe(FitFile.parse(dev_raw))
-            merged = fitmerge.merge(FitFile.parse(dev_raw), pfit)
-            merged_raw = merged.to_bytes()
+            merged_raw = fitmerge.merge(FitFile.parse(dev_raw), pfit).to_bytes()
             after = fitmerge.describe(FitFile.parse(merged_raw))
             log(f"   device fields: {', '.join(before['record_fields'])} (+{before['developer_fields']} Connect IQ)")
             log(f"   merged fields: {', '.join(after['record_fields'])} (+{after['developer_fields']} Connect IQ)")
@@ -276,26 +385,16 @@ def main():
             if args.dry_run:
                 log("   dry run: not uploading or deleting anything.")
                 continue
-
-            new_id = garmin.upload_fit(f"{workout_id}_merged.fit", merged_raw)
-            if new_id is None:  # async processing: find it by start time
-                for _ in range(10):
-                    time.sleep(6)
-                    for a in garmin.activities(when.strftime("%Y-%m-%d"), when.strftime("%Y-%m-%d")):
-                        if (abs(gmt_to_unix(a["startTimeGMT"]) - pstart) <= 5
-                                and a["activityId"] != dev_id and a not in p2g_copies):
-                            new_id = a["activityId"]
-                    if new_id:
-                        break
+            new_id = upload_and_find(garmin, f"{workout_id}_merged.fit", merged_raw, when, pstart,
+                                     copy_ids | {dev_id})
             if not new_id:
                 raise RuntimeError("uploaded the merged file but could not find it in Garmin Connect")
             garmin.rename(new_id, title)
             garmin.delete(dev_id)
-            for a in p2g_copies:
+            for a in copies:
                 garmin.delete(a["activityId"])
-            state[workout_id] = {"status": "merged", "merged_activity_id": new_id,
-                                 "device_activity_id": dev_id, "title": title,
-                                 "merged_at": datetime.now(timezone.utc).isoformat()}
+            state[workout_id] = {"status": "merged", "activity_id": new_id, "device_activity_id": dev_id,
+                                 "title": title, "merged_at": datetime.now(timezone.utc).isoformat()}
             save_state(args.data, state)
             log(f"✅ {title}: merged into activity {new_id}.")
         except Exception as e:  # noqa: BLE001

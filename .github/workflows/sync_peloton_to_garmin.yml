@@ -1,4 +1,6 @@
-# Syncs Peloton workouts to Garmin Connect once a day.
+# Syncs Peloton workouts to Garmin Connect once a day. P2G downloads and converts
+# each class; scripts/merge_peloton.py then uploads it, merged into the matching
+# watch/band recording when there is one, so each workout is a single activity.
 #
 # Garmin now blocks the old email/password sign-in from GitHub's servers, so this
 # workflow signs in with a Garmin "service ticket" instead. The ticket is traded
@@ -114,7 +116,7 @@ jobs:
             "StackedWorkouts": { "AutomaticallyStackWorkouts": false, "MaxAllowedGapSeconds": 300 }
           },
           "Peloton": { "NumWorkoutsToDownload": ${WORKOUTS} },
-          "Garmin": { "Upload": true, "FormatToUpload": "fit", "ServiceTicket": "${SERVICE_TICKET}" },
+          "Garmin": { "Upload": false, "FormatToUpload": "fit", "ServiceTicket": "${SERVICE_TICKET}" },
           "Observability": {
             "Prometheus": { "Enabled": false },
             "Jaeger": { "Enabled": false },
@@ -145,10 +147,13 @@ jobs:
           # P2G's console version saves the new Garmin login from the ticket but then
           # crashes before uploading (it can't edit its own config file). So sign in
           # first, then run again without the ticket to do the actual upload.
+          # (P2G only signs in while uploading, so this pass uploads; the merge step
+          # removes any duplicates it creates.)
           echo "::group::Sign in with the service ticket"
+          sed -i 's/"Upload": false/"Upload": true/' "$P2G_DIR/configuration.local.json"
           p2g "$P2G_DIR/signin.log" || true
           echo "::endgroup::"
-          sed -i 's/"ServiceTicket": "[^"]*"/"ServiceTicket": ""/' "$P2G_DIR/configuration.local.json"
+          sed -i -e 's/"ServiceTicket": "[^"]*"/"ServiceTicket": ""/' -e 's/"Upload": true/"Upload": false/' "$P2G_DIR/configuration.local.json"
         fi
         p2g "$P2G_DIR/sync.log"
 
@@ -180,6 +185,7 @@ jobs:
 
     # P2G exits "successfully" even when Garmin rejects it, which is why the old
     # workflow looked green while nothing was uploading. Fail loudly instead.
+    # (Uploads now happen in the merge step, which fails the run on its own errors.)
     - name: ✅ Check that the upload worked
       if: ${{ !cancelled() }}
       run: |
