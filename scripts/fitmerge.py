@@ -10,12 +10,16 @@ From Peloton we take:
     wrist estimates indoors), when Peloton has them
   * power (Peloton's Output, in watts), and incline as grade
   * cadence / heart rate only where the device recorded none
+  * calories, for Bike and Row classes only (Peloton's are based on measured
+    power there); every other class keeps the device's heart-rate-based calories
 """
 from fitkit import (FitFile, FILE_ID, SESSION, LAP, RECORD, EVENT, ACTIVITY,
                     TIMESTAMP, UINT8, SINT16, UINT16, UINT32)
 
 # Record fields
 R_HR, R_CAD, R_DIST, R_SPEED, R_POWER, R_GRADE, R_ESPEED = 3, 4, 5, 6, 7, 9, 73
+CALORIES, SPORT = 11, 5          # same field numbers in session and lap
+CYCLING, ROWING = 2, 15          # FIT sport values P2G uses for Bike and Row classes
 # Session / lap field numbers (they differ between the two messages)
 S = dict(start=2, elapsed=7, timer=8, dist=9, avg_speed=14, max_speed=15,
          avg_power=20, max_power=21, e_avg_speed=124, e_max_speed=125)
@@ -173,7 +177,27 @@ def merge(dfit, pfit):
                 m.set(4, tc + 1)
         final.append(m)
     dfit.messages = final
+    _use_peloton_calories(dfit, p_session)
     return dfit
+
+
+def _use_peloton_calories(dfit, p_session):
+    if p_session is None or p_session.get(SPORT) not in (CYCLING, ROWING):
+        return
+    p_cal = p_session.get(CALORIES)
+    if not p_cal:
+        return
+    sessions = dfit.of(SESSION)
+    d_cal = sum(m.get(CALORIES) or 0 for m in sessions)
+    for m in sessions:
+        m.set(CALORIES, p_cal, UINT16)
+    laps = dfit.of(LAP)
+    if d_cal > 0:  # keep each lap's share of the total
+        for m in laps:
+            if m.get(CALORIES) is not None:
+                m.set(CALORIES, m.get(CALORIES) * p_cal / d_cal)
+    elif len(laps) == 1:
+        laps[0].set(CALORIES, p_cal, UINT16)
 
 
 def _apply_totals(m, F, t, seconds, has_speed, has_power):
@@ -213,6 +237,7 @@ def describe(fit):
     if s:
         summary = dict(start=s.get(S["start"]), seconds=(s.get(S["timer"]) or 0) / 1000,
                        distance_m=(s.get(S["dist"]) or 0) / 100, avg_power=s.get(S["avg_power"]),
+                       calories=s.get(CALORIES),
                        training_effect=(s.get(24) or 0) / 10)
     return {"records": len(fit.of(RECORD)), "record_fields": fields,
             "developer_fields": len(dev), "session": summary}

@@ -328,6 +328,10 @@ def main():
 
         if rec.get("status") == "merged" and keeper:
             tidy(keeper)
+            k = next(a for a in acts if a["activityId"] == keeper)
+            log(f"✔ {title}: merged activity {keeper}; Garmin training load "
+                f"{k.get('activityTrainingLoad')}, aerobic TE {k.get('aerobicTrainingEffect')}, "
+                f"anaerobic TE {k.get('anaerobicTrainingEffect')}.")
             continue
 
         # Device recordings overlapping the class (not a copy of the class itself)
