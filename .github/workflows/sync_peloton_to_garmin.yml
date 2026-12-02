@@ -123,14 +123,26 @@ jobs:
         P2G_GARMIN__EMAIL: ${{ secrets.P2G_GARMIN__EMAIL }}
         P2G_GARMIN__PASSWORD: ${{ secrets.P2G_GARMIN__PASSWORD }}
       run: |
-        docker run --rm --user root \
-          -e P2G_PELOTON__EMAIL -e P2G_PELOTON__PASSWORD \
-          -e P2G_GARMIN__EMAIL -e P2G_GARMIN__PASSWORD \
-          -e TZ=America/New_York \
-          -v "$P2G_DIR/configuration.local.json:/app/configuration.local.json" \
-          -v "$P2G_DIR/data:/app/data" \
-          -v "$P2G_DIR/output:/app/output" \
-          "$P2G_IMAGE" 2>&1 | tee "$P2G_DIR/sync.log"
+        p2g() {
+          docker run --rm --user root \
+            -e P2G_PELOTON__EMAIL -e P2G_PELOTON__PASSWORD \
+            -e P2G_GARMIN__EMAIL -e P2G_GARMIN__PASSWORD \
+            -e TZ=America/New_York \
+            -v "$P2G_DIR/configuration.local.json:/app/configuration.local.json" \
+            -v "$P2G_DIR/data:/app/data" \
+            -v "$P2G_DIR/output:/app/output" \
+            "$P2G_IMAGE" 2>&1 | tee "$1"
+        }
+        if grep -q '"ServiceTicket": "ST-' "$P2G_DIR/configuration.local.json"; then
+          # P2G's console version saves the new Garmin login from the ticket but then
+          # crashes before uploading (it can't edit its own config file). So sign in
+          # first, then run again without the ticket to do the actual upload.
+          echo "::group::Sign in with the service ticket"
+          p2g "$P2G_DIR/signin.log" || true
+          echo "::endgroup::"
+          sed -i 's/"ServiceTicket": "[^"]*"/"ServiceTicket": ""/' "$P2G_DIR/configuration.local.json"
+        fi
+        p2g "$P2G_DIR/sync.log"
 
     # Save the (possibly refreshed) Garmin login for the next run, encrypted.
     # This runs even if the sync check below fails, so a good token is never lost.
