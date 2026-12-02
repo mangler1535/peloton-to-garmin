@@ -8,7 +8,7 @@
 # When the token expires (about once a month) the run fails and GitHub emails you.
 # To renew: get a new service ticket (see the link below), then run this workflow
 # by hand and paste the ticket into the "garminServiceTicket" box.
-# https://philosowaffle.github.io/peloton-to-garmin/authentication/garmin-service-ticket
+# https://philosowaffle.github.io/peloton-to-garmin/latest/authentication/garmin-service-ticket/
 
 name: 🔄 Sync Workflow
 
