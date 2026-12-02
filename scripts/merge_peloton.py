@@ -158,7 +158,9 @@ class TokenStore:
         self.holder[self.key] = _p2g_encrypt(json.dumps(self.session))
         with open(self.path, "w") as fh:
             json.dump(self.db, fh, indent=2)
-        log("🔑 Renewed the saved Garmin login.")
+        days = (new.get("refresh_token_expires_in") or 0) / 86400
+        log(f"🔑 Renewed the saved Garmin login (new refresh token: {'yes' if new.get('refresh_token') else 'no'}; "
+            f"sign-in now good for {days:.0f} more days).")
 
 
 # ------------------------------------------------------------ garmin API --
