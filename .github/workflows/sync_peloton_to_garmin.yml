@@ -1,95 +1,182 @@
-# This is a workflow that will automatically sync your Peloton rides with Garmin
+# Syncs Peloton workouts to Garmin Connect once a day.
+#
+# Garmin now blocks the old email/password sign-in from GitHub's servers, so this
+# workflow signs in with a Garmin "service ticket" instead. The ticket is traded
+# for a login token that lasts about 30 days. The token is kept between runs in an
+# encrypted GitHub Actions cache, so the daily schedule keeps working without you.
+#
+# When the token expires (about once a month) the run fails and GitHub emails you.
+# To renew: get a new service ticket (see the link below), then run this workflow
+# by hand and paste the ticket into the "garminServiceTicket" box.
+# https://philosowaffle.github.io/peloton-to-garmin/authentication/garmin-service-ticket
 
 name: 🔄 Sync Workflow
 
-# Controls when the action will run.
 on:
   workflow_dispatch:
     inputs:
+      garminServiceTicket:
+        # A ticket works once and expires within about a minute, so it is safe for it to appear in the run log.
+        description: "Garmin service ticket (ST-...). Only needed to sign in again, about once a month. It expires within a minute or so of getting it."
+        type: string
+        required: false
+        default: ""
       workoutsToDownload:
+        description: "How many recent Peloton workouts to sync"
         type: number
-        default: "5"
+        default: 5
       saveLocalCopy:
+        description: "Keep the converted FIT files as a downloadable artifact"
         type: boolean
         default: false
   schedule:
     - cron: '0 1 * * *'
 
+permissions:
+  contents: read
+  actions: write # lets the keep-alive step stop GitHub from pausing the daily schedule
+
+concurrency:
+  group: p2g-sync
+  cancel-in-progress: false
+
 env:
-  OUTPUT_DIR: /app/output
+  P2G_DIR: ${{ github.workspace }}/p2g
+  P2G_IMAGE: philosowaffle/peloton-to-garmin:console-stable
 
 jobs:
   sync:
     name: 🔄 Sync
     runs-on: ubuntu-latest
-    container: 
-      image:  philosowaffle/peloton-to-garmin:console-stable
-      options: --user root
     steps:
 
-    - name: 📁Create output directory
-      run: mkdir -p ${{ env.OUTPUT_DIR }}
+    - name: 🔑 Check secrets
+      env:
+        PELOTON_EMAIL: ${{ secrets.P2G_PELOTON__EMAIL }}
+        PELOTON_PASSWORD: ${{ secrets.P2G_PELOTON__PASSWORD }}
+        GARMIN_EMAIL: ${{ secrets.P2G_GARMIN__EMAIL }}
+        GARMIN_PASSWORD: ${{ secrets.P2G_GARMIN__PASSWORD }}
+      run: |
+        missing=0
+        for name in PELOTON_EMAIL PELOTON_PASSWORD GARMIN_EMAIL GARMIN_PASSWORD; do
+          if [ -z "${!name}" ]; then echo "::error::Repository secret P2G_${name/_/__} is not set."; missing=1; fi
+        done
+        exit $missing
+
+    - name: 📁 Create working folders
+      run: mkdir -p "$P2G_DIR/data" "$P2G_DIR/output" && chmod -R 777 "$P2G_DIR"
+
+    # P2G keeps its Garmin login token in /app/data. Bring back last run's copy.
+    - name: ♻ Restore saved Garmin login
+      uses: actions/cache/restore@v4
+      with:
+        path: p2g/data.enc
+        key: p2g-data-${{ github.run_id }}
+        restore-keys: p2g-data-
+
+    - name: 🔓 Decrypt saved Garmin login
+      env:
+        KEY: ${{ secrets.P2G_GARMIN__PASSWORD }}
+      run: |
+        if [ -f "$P2G_DIR/data.enc" ]; then
+          if openssl enc -d -aes-256-cbc -pbkdf2 -pass env:KEY -in "$P2G_DIR/data.enc" | tar -xz -C "$P2G_DIR/data"; then
+            echo "Restored saved Garmin login."
+          else
+            echo "::warning::Could not decrypt the saved Garmin login (did the Garmin password secret change?). A new service ticket may be needed."
+          fi
+          rm -f "$P2G_DIR/data.enc"
+        else
+          echo "No saved Garmin login yet."
+        fi
+        chmod -R 777 "$P2G_DIR"
 
     - name: 🗃 Create config file
       env:
-        DEFAULT_WORKOUT_NUM: 5
+        SERVICE_TICKET: ${{ github.event.inputs.garminServiceTicket }}
+        WORKOUTS: ${{ github.event.inputs.workoutsToDownload || 5 }}
+        SAVE_LOCAL: ${{ github.event.inputs.saveLocalCopy || false }}
       run: |
-        cat <<EOT > /app/configuration.local.json 
+        cat > "$P2G_DIR/configuration.local.json" <<EOT
         {
-          "App": {
-            "EnablePolling": false,
-            "CheckForUpdates": true,
-            "CloseConsoleOnFinish": true
-          },
+          "App": { "EnablePolling": false, "CheckForUpdates": true, "CloseConsoleOnFinish": true },
           "Format": {
-            "Fit": true,
-            "Json": false,
-            "Tcx": false,
-            "SaveLocalCopy": ${{ github.event.inputs.saveLocalCopy || false }},
-            "IncludeTimeInHRZones": false,
-            "IncludeTimeInPowerZones": false,
-            "StackedWorkouts": {
-              "AutomaticallyStackWorkouts": false,
-              "MaxAllowedGapSeconds": 300
-            }
+            "Fit": true, "Json": false, "Tcx": false,
+            "SaveLocalCopy": ${SAVE_LOCAL},
+            "IncludeTimeInHRZones": false, "IncludeTimeInPowerZones": false,
+            "StackedWorkouts": { "AutomaticallyStackWorkouts": false, "MaxAllowedGapSeconds": 300 }
           },
-          "Peloton": {
-            "NumWorkoutsToDownload": ${{ github.event.inputs.workoutsToDownload || env.DEFAULT_WORKOUT_NUM }},
-          },
-          "Garmin": {
-            "Upload": true,
-            "FormatToUpload": "fit"
-          },
+          "Peloton": { "NumWorkoutsToDownload": ${WORKOUTS} },
+          "Garmin": { "Upload": true, "FormatToUpload": "fit", "ServiceTicket": "${SERVICE_TICKET}" },
           "Observability": {
-            "Prometheus": {
-              "Enabled": false
-            },
-            "Jaeger": {
-              "Enabled": false
-            },
-            "Serilog": {
-              "Using": [ "Serilog.Sinks.Console"],
-              "MinimumLevel": "Information"
-            }
+            "Prometheus": { "Enabled": false },
+            "Jaeger": { "Enabled": false },
+            "Serilog": { "Using": [ "Serilog.Sinks.Console" ], "MinimumLevel": "Information" }
           }
         }
         EOT
-    
+        chmod 666 "$P2G_DIR/configuration.local.json"
+
     - name: ▶ Run P2G Sync
-      run: /app/ConsoleClient
-      if: ${{ env.P2G_PELOTON__EMAIL && env.P2G_PELOTON__PASSWORD && env.P2G_GARMIN__EMAIL && env.P2G_GARMIN__PASSWORD }}
-      working-directory: /app
       env:
         P2G_PELOTON__EMAIL: ${{ secrets.P2G_PELOTON__EMAIL }}
         P2G_PELOTON__PASSWORD: ${{ secrets.P2G_PELOTON__PASSWORD }}
         P2G_GARMIN__EMAIL: ${{ secrets.P2G_GARMIN__EMAIL }}
         P2G_GARMIN__PASSWORD: ${{ secrets.P2G_GARMIN__PASSWORD }}
-        TZ: America/Chicago
+      run: |
+        docker run --rm --user root \
+          -e P2G_PELOTON__EMAIL -e P2G_PELOTON__PASSWORD \
+          -e P2G_GARMIN__EMAIL -e P2G_GARMIN__PASSWORD \
+          -e TZ=America/New_York \
+          -v "$P2G_DIR/configuration.local.json:/app/configuration.local.json" \
+          -v "$P2G_DIR/data:/app/data" \
+          -v "$P2G_DIR/output:/app/output" \
+          "$P2G_IMAGE" 2>&1 | tee "$P2G_DIR/sync.log"
 
-    - name: ⤴ Upload output directory
+    # Save the (possibly refreshed) Garmin login for the next run, encrypted.
+    # This runs even if the sync check below fails, so a good token is never lost.
+    - name: 🔐 Save Garmin login for next run
+      if: ${{ !cancelled() }}
+      env:
+        KEY: ${{ secrets.P2G_GARMIN__PASSWORD }}
+      run: |
+        sudo tar -cz -C "$P2G_DIR/data" . | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:KEY -out "$P2G_DIR/data.enc"
+
+    - name: 💾 Store saved login
+      if: ${{ !cancelled() && hashFiles('p2g/data.enc') != '' }}
+      uses: actions/cache/save@v4
+      with:
+        path: p2g/data.enc
+        key: p2g-data-${{ github.run_id }}
+
+    # P2G exits "successfully" even when Garmin rejects it, which is why the old
+    # workflow looked green while nothing was uploading. Fail loudly instead.
+    - name: ✅ Check that the upload worked
+      if: ${{ !cancelled() }}
+      run: |
+        log="$P2G_DIR/sync.log"
+        if grep -qiE "NeedServiceTicket|failed to authenticate with Garmin|Garmin Uploader failed|Failed to upload|TooManyRequests" "$log"; then
+          echo "::error::Garmin upload failed. If this mentions sign-in or a service ticket, get a new service ticket and run this workflow by hand with it."
+          grep -E " ERR\]|NeedServiceTicket|TooManyRequests|Exception:" "$log" | grep -v "Sync Status to Db" | head -20
+          exit 1
+        fi
+        if ! grep -q "Done." "$log"; then
+          echo "::error::P2G did not finish. See the Run P2G Sync step."
+          exit 1
+        fi
+        echo "Sync finished without Garmin errors."
+
+    # GitHub pauses scheduled workflows in repos with no activity for 60 days.
+    # That is what stopped the daily sync in March 2026. Re-enabling keeps it alive.
+    - name: ⏰ Keep the daily schedule alive
+      if: ${{ always() }}
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/sync_peloton_to_garmin.yml/enable" || echo "::warning::Could not refresh the schedule."
+
+    - name: ⤴ Upload converted files
       uses: actions/upload-artifact@v4
       if: ${{ github.event.inputs.saveLocalCopy == 'true' }}
       with:
         name: output
-        path: ${{ env.OUTPUT_DIR }}
-        if-no-files-found: error
+        path: p2g/output
+        if-no-files-found: warn
