@@ -67,8 +67,11 @@ def _p2g_decrypt(b64):
 
 
 def load_access_token(data_dir):
-    path = os.path.join(data_dir, "GarminDb.json")
-    with open(path) as fh:
+    # P2G names it GarminDbDb.json (DbBase appends "Db"); accept either spelling
+    paths = sorted(glob.glob(os.path.join(data_dir, "GarminDb*.json")))
+    if not paths:
+        raise RuntimeError(f"No Garmin login file in {data_dir} ({os.listdir(data_dir)}).")
+    with open(paths[0]) as fh:
         db = json.load(fh)
 
     def walk(o):
