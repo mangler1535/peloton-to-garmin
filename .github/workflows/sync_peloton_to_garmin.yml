@@ -7,9 +7,12 @@
 # for a login token that lasts about 30 days. The token is kept between runs in an
 # encrypted GitHub Actions cache, so the daily schedule keeps working without you.
 #
-# When the token expires (about once a month) the run fails and GitHub emails you.
-# To renew: get a new service ticket (see the link below), then run this workflow
-# by hand and paste the ticket into the "garminServiceTicket" box.
+# Progress and results are sent to your iPhone through ntfy (secret NTFY_TOPIC).
+# A failed run retries itself up to 2 more times, a minute apart, unless the
+# failure is an expired Garmin login. Then the notification opens Garmin's
+# sign-in page: sign in, copy the ST-...-sso code from the error page, and tap
+# the iPhone "Sync Peloton" shortcut (it sends the copied code as the ticket).
+# You can also run this workflow by hand and paste the ticket into "garminServiceTicket".
 # https://philosowaffle.github.io/peloton-to-garmin/latest/authentication/garmin-service-ticket/
 
 name: 🔄 Sync Workflow
@@ -35,6 +38,10 @@ on:
         description: "Merge step: only report what it would merge, change nothing"
         type: boolean
         default: false
+      attempt:
+        description: "Try number (set automatically when a failed run retries itself)"
+        type: number
+        default: 1
   schedule:
     - cron: '0 1 * * *'
 
@@ -48,6 +55,13 @@ concurrency:
 
 env:
   P2G_DIR: ${{ github.workspace }}/p2g
+  NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+  ATTEMPT: ${{ github.event.inputs.attempt || 1 }}
+  MAX_ATTEMPTS: 3
+  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+  GARMIN_SIGNIN_URL: https://sso.garmin.com/mobile/sso/en_US/sign-in?clientId=GCM_ANDROID_DARK&service=https://mobile.integration.garmin.com/gcm/android
+  # Progress notifications for button presses; nightly runs only report problems
+  CHATTY: ${{ github.event_name == 'workflow_dispatch' }}
   P2G_IMAGE: philosowaffle/peloton-to-garmin:console-stable
 
 jobs:
@@ -60,6 +74,13 @@ jobs:
       uses: actions/checkout@v4
       with:
         sparse-checkout: scripts
+
+    - name: 📣 Notify started
+      if: ${{ env.CHATTY == 'true' }}
+      run: |
+        extra=""; [ "$ATTEMPT" -gt 1 ] && extra=" (try $ATTEMPT of $MAX_ATTEMPTS)"
+        [ -n "${{ github.event.inputs.garminServiceTicket }}" ] && extra="$extra, signing in to Garmin with your code"
+        scripts/notify.sh "Peloton sync started" "Getting your recent Peloton classes$extra…" "arrows_counterclockwise" "" "$RUN_URL"
 
     - name: 🔑 Check secrets
       env:
@@ -156,6 +177,9 @@ jobs:
           sed -i -e 's/"ServiceTicket": "[^"]*"/"ServiceTicket": ""/' -e 's/"Upload": true/"Upload": false/' "$P2G_DIR/configuration.local.json"
         fi
         p2g "$P2G_DIR/sync.log"
+        n=$(find "$P2G_DIR/output" -name '*.fit' 2>/dev/null | wc -l)
+        [ "$CHATTY" = true ] && scripts/notify.sh "Peloton sync working" "Got $n Peloton classes. Merging them with your Garmin recordings…" "hourglass_flowing_sand" "" "$RUN_URL"
+        true
 
     # Combine each Peloton class with the watch/band recording of the same workout
     # into a single Garmin activity (see scripts/merge_peloton.py).
@@ -165,7 +189,7 @@ jobs:
       run: |
         sudo chmod -R a+rwX "$P2G_DIR"
         python3 scripts/merge_peloton.py --data "$P2G_DIR/data" --peloton-fit-dir "$P2G_DIR/output" \
-          ${{ github.event.inputs.mergeDryRun == 'true' && '--dry-run' || '' }}
+          ${{ github.event.inputs.mergeDryRun == 'true' && '--dry-run' || '' }} 2>&1 | tee "$P2G_DIR/merge.log"
 
     # Save the (possibly refreshed) Garmin login for the next run, encrypted.
     # This runs even if the sync check below fails, so a good token is never lost.
@@ -208,6 +232,43 @@ jobs:
       env:
         GH_TOKEN: ${{ github.token }}
       run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/sync_peloton_to_garmin.yml/enable" || echo "::warning::Could not refresh the schedule."
+
+    # Final notification, and an automatic retry when a run fails for a reason a
+    # retry can fix (not an expired Garmin login).
+    - name: 📣 Report result / retry
+      if: ${{ always() }}
+      env:
+        GH_TOKEN: ${{ github.token }}
+        STATUS: ${{ job.status }}
+        WORKOUTS: ${{ github.event.inputs.workoutsToDownload || 5 }}
+      run: |
+        log="$P2G_DIR/merge.log"; touch "$log"
+        merged=$(grep -c "^✅" "$log" || true); uploaded=$(grep -c "^⬆" "$log" || true)
+        if [ "$STATUS" = "success" ]; then
+          if [ "$merged" -gt 0 ] || [ "$uploaded" -gt 0 ]; then
+            msg="Merged $merged class(es) with your Garmin recordings, uploaded $uploaded on their own."
+            names=$(grep -hE "^(✅|⬆)" "$log" | sed -E 's/^(✅|⬆) ([^:]*):.*/• \2/' | head -6)
+            [ -n "$names" ] && msg="$msg"$'\n'"$names"
+          else
+            msg="Everything was already up to date in Garmin Connect."
+          fi
+          [ "$CHATTY" = true ] && scripts/notify.sh "Peloton sync done ✅" "$msg" "white_check_mark" "" "https://connect.garmin.com/modern/activities"
+          exit 0
+        fi
+        if grep -qi "service ticket" "$log" "$P2G_DIR/signin.log" 2>/dev/null || [ ! -s "$P2G_DIR/data/GarminDbDb.json" ]; then
+          scripts/notify.sh "Garmin sign-in needed" "Tap here to sign in to Garmin. On the page that says it can't find the server, copy the ST-…-sso code, then tap your Sync Peloton button." "key" "high" "$GARMIN_SIGNIN_URL"
+          exit 0
+        fi
+        if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
+          next=$((ATTEMPT + 1))
+          scripts/notify.sh "Peloton sync failed — retrying" "Try $ATTEMPT of $MAX_ATTEMPTS failed. Trying again in a minute (try $next of $MAX_ATTEMPTS)." "repeat" "" "$RUN_URL"
+          sleep 60
+          gh workflow run sync_peloton_to_garmin.yml -R "${{ github.repository }}" --ref "${{ github.ref_name }}" \
+            -f attempt="$next" -f workoutsToDownload="$WORKOUTS" \
+            || scripts/notify.sh "Peloton sync failed" "Couldn't start the retry. Tap to see what went wrong." "x" "high" "$RUN_URL"
+        else
+          scripts/notify.sh "Peloton sync failed ❌" "Failed $MAX_ATTEMPTS times in a row. Tap to see what went wrong." "x" "high" "$RUN_URL"
+        fi
 
     - name: ⤴ Upload converted files
       uses: actions/upload-artifact@v4
