@@ -49,6 +49,10 @@ UA = "GCM-iOS-5.7.2.1"
 P2G_KEY = bytes([93, 200, 159, 57, 99, 83, 228, 185, 232, 146, 99, 32, 196, 228, 250, 171,
                  51, 127, 166, 88, 155, 7, 123, 92, 166, 216, 37, 103, 41, 240, 204, 70]).hex()
 P2G_IV = bytes([170, 245, 63, 175, 180, 206, 91, 224, 69, 186, 51, 196, 193, 166, 245, 50]).hex()
+# Garmin Connect has no "Stretching" type; Mobility is its stretching activity.
+# FIT can't express it (P2G's flexibility_training lands as Strength), so set it via the API.
+FLEXIBILITY_TRAINING = 19   # FIT sub_sport P2G uses for Peloton Stretching classes
+GARMIN_TYPE_OVERRIDES = {FLEXIBILITY_TRAINING: ("mobility", 255)}
 MIN_OVERLAP = 0.5      # device activity must cover at least half the class
 SAME_START_SECONDS = 120
 
@@ -223,6 +227,12 @@ class Garmin:
                   json.dumps({"activityId": activity_id, "activityName": name}).encode(),
                   {"Content-Type": "application/json"})
 
+    def set_type(self, activity_id, type_key, type_id):
+        self._req("PUT", f"/activity-service/activity/{activity_id}",
+                  json.dumps({"activityId": activity_id,
+                              "activityTypeDTO": {"typeKey": type_key, "typeId": type_id}}).encode(),
+                  {"Content-Type": "application/json"})
+
     def delete(self, activity_id):
         self._req("DELETE", f"/activity-service/activity/{activity_id}")
 
@@ -265,6 +275,18 @@ def save_state(data_dir, state):
         json.dump(state, fh, indent=1, sort_keys=True)
 
 
+def ensure_type(garmin, pfit, activity_id, current_key, title, dry_run):
+    """Peloton's activity type rules, including ones FIT files can't express."""
+    p_session = pfit.first(fitmerge.SESSION)
+    sub = p_session.get(fitmerge.SUB_SPORT) if p_session else None
+    want = GARMIN_TYPE_OVERRIDES.get(sub)
+    if not want or not activity_id or current_key == want[0]:
+        return
+    log(f"🏷 {title}: setting activity type to {want[0]} (was {current_key}).")
+    if not dry_run:
+        garmin.set_type(activity_id, *want)
+
+
 def upload_and_find(garmin, filename, content, when, pstart, exclude):
     new_id = garmin.upload_fit(filename, content)
     if new_id:
@@ -291,11 +313,6 @@ def main():
         return 0
 
     garmin = Garmin(TokenStore(args.data))
-    try:  # temporary: list Garmin activity types related to stretching
-        types = garmin._req("GET", "/activity-service/activity/activityTypes") or []
-        log("   all types: " + ", ".join(f"{t.get('typeKey')}={t.get('typeId')}/{t.get('parentTypeId')}" for t in types))
-    except Exception as e:  # noqa: BLE001
-        log(f"   stretch types: {e}")
     state = load_state(args.data)
     backups = os.path.join(args.data, "merge_backups")
     os.makedirs(backups, exist_ok=True)
@@ -321,8 +338,6 @@ def main():
                   if abs(gmt_to_unix(a["startTimeGMT"]) - pstart) <= SAME_START_SECONDS
                   and norm(a.get("activityName")) == norm(file_title)]
         title = copies[0]["activityName"] if copies else file_title
-        for a in copies:  # temporary: see which Garmin type Peloton-only uploads get
-            log(f"   type check: {title} -> {(a.get('activityType') or {}).get('typeKey')}")
         rec = state.get(workout_id) or {}
         keeper = rec.get("activity_id") or rec.get("merged_activity_id")
         if keeper not in {a["activityId"] for a in acts}:
@@ -338,6 +353,7 @@ def main():
         if rec.get("status") == "merged" and keeper:
             tidy(keeper)
             k = next(a for a in acts if a["activityId"] == keeper)
+            ensure_type(garmin, pfit, keeper, (k.get("activityType") or {}).get("typeKey"), title, args.dry_run)
             log(f"✔ {title}: merged activity {keeper}; Garmin training load "
                 f"{k.get('activityTrainingLoad')}, aerobic TE {k.get('aerobicTrainingEffect')}, "
                 f"anaerobic TE {k.get('anaerobicTrainingEffect')}.")
@@ -361,10 +377,13 @@ def main():
             if not candidates:
                 if keeper:
                     tidy(keeper)
+                    k = next(a for a in acts if a["activityId"] == keeper)
+                    ensure_type(garmin, pfit, keeper, (k.get("activityType") or {}).get("typeKey"), title, args.dry_run)
                     continue
                 if copies:
                     keep = copies[0]["activityId"]
                     tidy(keep)
+                    ensure_type(garmin, pfit, keep, (copies[0].get("activityType") or {}).get("typeKey"), title, args.dry_run)
                     state[workout_id] = {"status": "uploaded", "activity_id": keep, "title": title}
                     save_state(args.data, state)
                     log(f"… {title}: no Garmin device recording found (yet); keeping the Peloton-only activity.")
@@ -375,6 +394,7 @@ def main():
                 new_id = upload_and_find(garmin, f"{workout_id}.fit", open(path, "rb").read(), when, pstart, set())
                 if new_id:
                     garmin.rename(new_id, title)
+                    ensure_type(garmin, pfit, new_id, None, title, args.dry_run)
                 state[workout_id] = {"status": "uploaded", "activity_id": new_id, "title": title}
                 save_state(args.data, state)
                 continue
@@ -403,6 +423,7 @@ def main():
             if not new_id:
                 raise RuntimeError("uploaded the merged file but could not find it in Garmin Connect")
             garmin.rename(new_id, title)
+            ensure_type(garmin, pfit, new_id, None, title, args.dry_run)
             garmin.delete(dev_id)
             for a in copies:
                 garmin.delete(a["activityId"])
