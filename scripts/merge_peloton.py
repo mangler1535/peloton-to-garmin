@@ -293,9 +293,7 @@ def main():
     garmin = Garmin(TokenStore(args.data))
     try:  # temporary: list Garmin activity types related to stretching
         types = garmin._req("GET", "/activity-service/activity/activityTypes") or []
-        log("   stretch types: " + ", ".join(f"{t.get('typeKey')}={t.get('typeId')}" for t in types
-                                             if "stretch" in (t.get("typeKey") or "") or "flex" in (t.get("typeKey") or "")
-                                             or t.get("typeKey") in ("yoga", "strength_training", "cardio", "indoor_cardio")))
+        log("   all types: " + ", ".join(f"{t.get('typeKey')}={t.get('typeId')}/{t.get('parentTypeId')}" for t in types))
     except Exception as e:  # noqa: BLE001
         log(f"   stretch types: {e}")
     state = load_state(args.data)
