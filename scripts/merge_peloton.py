@@ -305,6 +305,8 @@ def main():
     ap.add_argument("--data", required=True)
     ap.add_argument("--peloton-fit-dir", required=True)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--remerge", action="store_true",
+                    help="redo merges already done (e.g. after the merge rules change)")
     args = ap.parse_args()
 
     files = sorted(glob.glob(os.path.join(args.peloton_fit_dir, "**", "*.fit"), recursive=True))
@@ -350,7 +352,12 @@ def main():
                     if not args.dry_run:
                         garmin.delete(a["activityId"])
 
-        if rec.get("status") == "merged" and keeper:
+        if rec.get("status") == "merged" and keeper and args.remerge:
+            k = next(a for a in acts if a["activityId"] == keeper)
+            candidates = [(1, k)]
+            copy_ids = {a["activityId"] for a in copies}
+            log(f"♻ {title}: redoing the merge with the latest rules.")
+        elif rec.get("status") == "merged" and keeper:
             tidy(keeper)
             k = next(a for a in acts if a["activityId"] == keeper)
             ensure_type(garmin, pfit, keeper, (k.get("activityType") or {}).get("typeKey"), title, args.dry_run)
@@ -360,9 +367,10 @@ def main():
             continue
 
         # Device recordings overlapping the class (not a copy of the class itself)
-        candidates = []
-        copy_ids = {a["activityId"] for a in copies}
-        for a in acts:
+        if not (rec.get("status") == "merged" and keeper and args.remerge):
+            candidates = []
+            copy_ids = {a["activityId"] for a in copies}
+        for a in (acts if not (rec.get("status") == "merged" and keeper and args.remerge) else []):
             if a["activityId"] in copy_ids:
                 continue
             s_, e_ = span(a)
@@ -426,7 +434,8 @@ def main():
             ensure_type(garmin, pfit, new_id, None, title, args.dry_run)
             garmin.delete(dev_id)
             for a in copies:
-                garmin.delete(a["activityId"])
+                if a["activityId"] != dev_id:
+                    garmin.delete(a["activityId"])
             state[workout_id] = {"status": "merged", "activity_id": new_id, "device_activity_id": dev_id,
                                  "title": title, "merged_at": datetime.now(timezone.utc).isoformat()}
             save_state(args.data, state)

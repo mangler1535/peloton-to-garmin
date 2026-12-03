@@ -8,7 +8,8 @@ From Peloton we take:
   * the start time and duration (device samples outside Peloton's class are trimmed)
   * speed and distance (the Tread/Bike/Row belt or flywheel, more accurate than
     wrist estimates indoors), when Peloton has them
-  * power (Peloton's Output, in watts), and incline as grade
+  * power (Peloton's Output, in watts), incline as grade, and elevation
+    (altitude and total ascent, from the Tread's incline)
   * cadence / heart rate only where the device recorded none
   * the activity type: whatever the device was set to (e.g. Cardio or Yoga), the
     merged activity becomes Peloton's type (Treadmill Running, Indoor Cycling,
@@ -21,6 +22,9 @@ from fitkit import (FitFile, FILE_ID, SESSION, LAP, RECORD, EVENT, ACTIVITY,
 
 # Record fields
 R_HR, R_CAD, R_DIST, R_SPEED, R_POWER, R_GRADE, R_ESPEED = 3, 4, 5, 6, 7, 9, 73
+R_ALT, R_EALT = 2, 78            # altitude: raw = (metres + 500) * 5 in both fields
+S_ASCENT, S_DESCENT = 22, 23     # session total ascent/descent (metres)
+L_ASCENT, L_DESCENT = 21, 22     # lap total ascent/descent (metres)
 CALORIES, SPORT = 11, 5          # same field numbers in session and lap
 RUNNING, CYCLING, WALKING, ROWING = 1, 2, 11, 15   # FIT sport values
 INDOOR_ROWING = 14                                  # FIT sub_sport
@@ -47,6 +51,7 @@ def peloton_series(pfit):
             "grade": r.get(R_GRADE),
             "cad": r.get(R_CAD),
             "hr": r.get(R_HR),
+            "alt": r.get(R_EALT) if r.has(R_EALT) else r.get(R_ALT),
         }
     return series
 
@@ -82,6 +87,7 @@ def merge(dfit, pfit):
     p_has_speed = any(v["speed"] for v in series.values())
     p_has_power = any(v["power"] for v in series.values())
     p_has_grade = any(v["grade"] is not None for v in series.values())
+    p_has_alt = any(v["alt"] is not None for v in series.values())
     p_session = pfit.first(SESSION)
     p_total_dist = p_session.get(S["dist"]) if p_session else None  # centimetres
 
@@ -107,6 +113,10 @@ def merge(dfit, pfit):
                     m.set(R_POWER, p["power"], UINT16)
                 if p_has_grade and p["grade"] is not None:
                     m.set(R_GRADE, p["grade"], SINT16)
+                if p_has_alt and p["alt"] is not None:
+                    m.set(R_ALT, p["alt"], UINT16)
+                    if m._find(R_EALT) is not None:
+                        m.set(R_EALT, p["alt"])
                 if p["cad"] is not None and not m.has(R_CAD):
                     m.set(R_CAD, p["cad"], UINT8)
                 if p["hr"] is not None and not m.has(R_HR):
@@ -159,6 +169,10 @@ def merge(dfit, pfit):
                 if m._find(L[f]) is not None:
                     m.set(L[f], (end - start) * 1000)
             _apply_totals(m, L, summarize(start, end), end - start, p_has_speed, p_has_power)
+            if p_has_alt:
+                up, down = _climb(series, start, end)
+                m.set(L_ASCENT, up, UINT16)
+                m.set(L_DESCENT, down, UINT16)
         elif g == SESSION:
             m.set(S["start"], pstart)
             m.set(TIMESTAMP, pend)
@@ -173,6 +187,12 @@ def merge(dfit, pfit):
                 if p_session.get(S["max_power"]) is not None:
                     t["max_power"] = p_session.get(S["max_power"])
             _apply_totals(m, S, t, pend - pstart, p_has_speed, p_has_power)
+            if p_has_alt or (p_session is not None and p_session.get(S_ASCENT) is not None):
+                up, down = _climb(series, pstart, pend)
+                if p_session is not None and p_session.get(S_ASCENT) is not None:
+                    up = p_session.get(S_ASCENT)  # Peloton's own "Elevation" total
+                m.set(S_ASCENT, up, UINT16)
+                m.set(S_DESCENT, down, UINT16)
         elif g == ACTIVITY:
             if m._find(0) is not None:
                 m.set(0, (pend - pstart) * 1000)  # total_timer_time
@@ -230,6 +250,15 @@ def _use_peloton_calories(dfit, p_session):
         laps[0].set(CALORIES, p_cal, UINT16)
 
 
+def _climb(series, t0, t1):
+    """Total ascent/descent in metres from Peloton's altitude samples between t0 and t1."""
+    alts = [series[t]["alt"] / 5.0 - 500 for t in sorted(series)
+            if t0 <= t <= t1 and series[t]["alt"] is not None]
+    up = sum(max(b - a, 0) for a, b in zip(alts, alts[1:]))
+    down = sum(max(a - b, 0) for a, b in zip(alts, alts[1:]))
+    return up, down
+
+
 def _apply_totals(m, F, t, seconds, has_speed, has_power):
     if has_speed and t.get("dist") is not None:
         m.set(F["dist"], t["dist"], UINT32)
@@ -267,7 +296,7 @@ def describe(fit):
     if s:
         summary = dict(start=s.get(S["start"]), seconds=(s.get(S["timer"]) or 0) / 1000,
                        distance_m=(s.get(S["dist"]) or 0) / 100, avg_power=s.get(S["avg_power"]),
-                       calories=s.get(CALORIES),
+                       calories=s.get(CALORIES), ascent_m=s.get(S_ASCENT),
                        training_effect=(s.get(24) or 0) / 10)
     return {"records": len(fit.of(RECORD)), "record_fields": fields,
             "developer_fields": len(dev), "session": summary}

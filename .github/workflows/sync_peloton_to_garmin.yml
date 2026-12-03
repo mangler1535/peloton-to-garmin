@@ -38,6 +38,10 @@ on:
         description: "Merge step: only report what it would merge, change nothing"
         type: boolean
         default: false
+      remerge:
+        description: "Redo merges already done (after the merge rules change)"
+        type: boolean
+        default: false
       attempt:
         description: "Try number (set automatically when a failed run retries itself)"
         type: number
@@ -179,7 +183,8 @@ jobs:
       run: |
         sudo chmod -R a+rwX "$P2G_DIR"
         python3 scripts/merge_peloton.py --data "$P2G_DIR/data" --peloton-fit-dir "$P2G_DIR/output" \
-          ${{ github.event.inputs.mergeDryRun == 'true' && '--dry-run' || '' }} 2>&1 | tee "$P2G_DIR/merge.log"
+          ${{ github.event.inputs.mergeDryRun == 'true' && '--dry-run' || '' }} \
+          ${{ github.event.inputs.remerge == 'true' && '--remerge' || '' }} 2>&1 | tee "$P2G_DIR/merge.log"
 
     # Save the (possibly refreshed) Garmin login for the next run, encrypted.
     # This runs even if the sync check below fails, so a good token is never lost.
