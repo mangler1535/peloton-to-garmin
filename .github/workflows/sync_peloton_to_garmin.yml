@@ -60,7 +60,7 @@ env:
   MAX_ATTEMPTS: 3
   RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
   GARMIN_SIGNIN_URL: https://sso.garmin.com/mobile/sso/en_US/sign-in?clientId=GCM_ANDROID_DARK&service=https://mobile.integration.garmin.com/gcm/android
-  # Progress notifications for button presses; nightly runs only report problems
+  # Button presses get a 'done' notification; nightly runs only report problems
   CHATTY: ${{ github.event_name == 'workflow_dispatch' }}
   P2G_IMAGE: philosowaffle/peloton-to-garmin:console-stable
 
@@ -74,13 +74,6 @@ jobs:
       uses: actions/checkout@v4
       with:
         sparse-checkout: scripts
-
-    - name: 📣 Notify started
-      if: ${{ env.CHATTY == 'true' }}
-      run: |
-        extra=""; [ "$ATTEMPT" -gt 1 ] && extra=" (try $ATTEMPT of $MAX_ATTEMPTS)"
-        [ -n "${{ github.event.inputs.garminServiceTicket }}" ] && extra="$extra, signing in to Garmin with your code"
-        scripts/notify.sh "Peloton sync started" "Getting your recent Peloton classes$extra…" "arrows_counterclockwise" "high" "$RUN_URL"
 
     - name: 🔑 Check secrets
       env:
@@ -177,9 +170,6 @@ jobs:
           sed -i -e 's/"ServiceTicket": "[^"]*"/"ServiceTicket": ""/' -e 's/"Upload": true/"Upload": false/' "$P2G_DIR/configuration.local.json"
         fi
         p2g "$P2G_DIR/sync.log"
-        n=$(find "$P2G_DIR/output" -name '*.fit' 2>/dev/null | wc -l)
-        [ "$CHATTY" = true ] && scripts/notify.sh "Peloton sync working" "Got $n Peloton classes. Merging them with your Garmin recordings…" "hourglass_flowing_sand" "high" "$RUN_URL"
-        true
 
     # Combine each Peloton class with the watch/band recording of the same workout
     # into a single Garmin activity (see scripts/merge_peloton.py).
