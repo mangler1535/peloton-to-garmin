@@ -242,7 +242,7 @@ jobs:
         STATUS: ${{ job.status }}
         WORKOUTS: ${{ github.event.inputs.workoutsToDownload || 5 }}
       run: |
-        log="$P2G_DIR/merge.log"; touch "$log"
+        mkdir -p "$P2G_DIR"; log="$P2G_DIR/merge.log"; touch "$log"
         merged=$(grep -c "^✅" "$log" || true); uploaded=$(grep -c "^⬆" "$log" || true)
         if [ "$STATUS" = "success" ]; then
           if [ "$merged" -gt 0 ] || [ "$uploaded" -gt 0 ]; then
@@ -255,7 +255,7 @@ jobs:
           [ "$CHATTY" = true ] && scripts/notify.sh "Peloton sync done ✅" "$msg" "white_check_mark" "" "https://connect.garmin.com/modern/activities"
           exit 0
         fi
-        if grep -qi "service ticket" "$log" "$P2G_DIR/signin.log" 2>/dev/null || [ ! -s "$P2G_DIR/data/GarminDbDb.json" ]; then
+        if grep -qi "service ticket" "$log" "$P2G_DIR/signin.log" 2>/dev/null; then
           scripts/notify.sh "Garmin sign-in needed" "Tap here to sign in to Garmin. On the page that says it can't find the server, copy the ST-…-sso code, then tap your Sync Peloton button." "key" "high" "$GARMIN_SIGNIN_URL"
           exit 0
         fi
