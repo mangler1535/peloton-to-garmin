@@ -68,6 +68,10 @@ env:
   CHATTY: ${{ github.event_name == 'workflow_dispatch' }}
   P2G_IMAGE: philosowaffle/peloton-to-garmin:console-stable
 
+defaults:
+  run:
+    shell: bash  # bash -eo pipefail, so a failure piped into tee fails the step
+
 jobs:
   sync:
     name: 🔄 Sync
