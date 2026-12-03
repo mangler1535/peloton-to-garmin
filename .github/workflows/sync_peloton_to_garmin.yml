@@ -252,7 +252,7 @@ jobs:
           else
             msg="Everything was already up to date in Garmin Connect."
           fi
-          [ "$CHATTY" = true ] && scripts/notify.sh "Peloton sync done ✅" "$msg" "white_check_mark" "" "https://connect.garmin.com/modern/activities"
+          [ "$CHATTY" = true ] && scripts/notify.sh "Peloton sync done" "$msg" "white_check_mark" "" "https://connect.garmin.com/modern/activities"
           exit 0
         fi
         if grep -qi "service ticket" "$log" "$P2G_DIR/signin.log" 2>/dev/null; then
@@ -267,7 +267,7 @@ jobs:
             -f attempt="$next" -f workoutsToDownload="$WORKOUTS" \
             || scripts/notify.sh "Peloton sync failed" "Couldn't start the retry. Tap to see what went wrong." "x" "high" "$RUN_URL"
         else
-          scripts/notify.sh "Peloton sync failed ❌" "Failed $MAX_ATTEMPTS times in a row. Tap to see what went wrong." "x" "high" "$RUN_URL"
+          scripts/notify.sh "Peloton sync failed" "Failed $MAX_ATTEMPTS times in a row. Tap to see what went wrong." "x" "high" "$RUN_URL"
         fi
 
     - name: ⤴ Upload converted files
