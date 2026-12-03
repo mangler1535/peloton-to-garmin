@@ -80,7 +80,7 @@ jobs:
       run: |
         extra=""; [ "$ATTEMPT" -gt 1 ] && extra=" (try $ATTEMPT of $MAX_ATTEMPTS)"
         [ -n "${{ github.event.inputs.garminServiceTicket }}" ] && extra="$extra, signing in to Garmin with your code"
-        scripts/notify.sh "Peloton sync started" "Getting your recent Peloton classes$extra…" "arrows_counterclockwise" "" "$RUN_URL"
+        scripts/notify.sh "Peloton sync started" "Getting your recent Peloton classes$extra…" "arrows_counterclockwise" "high" "$RUN_URL"
 
     - name: 🔑 Check secrets
       env:
@@ -178,7 +178,7 @@ jobs:
         fi
         p2g "$P2G_DIR/sync.log"
         n=$(find "$P2G_DIR/output" -name '*.fit' 2>/dev/null | wc -l)
-        [ "$CHATTY" = true ] && scripts/notify.sh "Peloton sync working" "Got $n Peloton classes. Merging them with your Garmin recordings…" "hourglass_flowing_sand" "" "$RUN_URL"
+        [ "$CHATTY" = true ] && scripts/notify.sh "Peloton sync working" "Got $n Peloton classes. Merging them with your Garmin recordings…" "hourglass_flowing_sand" "high" "$RUN_URL"
         true
 
     # Combine each Peloton class with the watch/band recording of the same workout
@@ -252,7 +252,7 @@ jobs:
           else
             msg="Everything was already up to date in Garmin Connect."
           fi
-          [ "$CHATTY" = true ] && scripts/notify.sh "Peloton sync done" "$msg" "white_check_mark" "" "https://connect.garmin.com/modern/activities"
+          [ "$CHATTY" = true ] && scripts/notify.sh "Peloton sync done" "$msg" "white_check_mark" "high" "https://connect.garmin.com/modern/activities"
           exit 0
         fi
         if grep -qi "service ticket" "$log" "$P2G_DIR/signin.log" 2>/dev/null; then
