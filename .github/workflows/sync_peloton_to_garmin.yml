@@ -82,6 +82,9 @@ jobs:
         [ -n "${{ github.event.inputs.garminServiceTicket }}" ] && extra="$extra, signing in to Garmin with your code"
         scripts/notify.sh "Peloton sync started" "Getting your recent Peloton classes$extra…" "arrows_counterclockwise" "" "$RUN_URL"
 
+    - name: 🧪 Simulated failure (test branch only)
+      run: exit 1
+
     - name: 🔑 Check secrets
       env:
         PELOTON_EMAIL: ${{ secrets.P2G_PELOTON__EMAIL }}
@@ -262,7 +265,7 @@ jobs:
         if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
           next=$((ATTEMPT + 1))
           scripts/notify.sh "Peloton sync failed — retrying" "Try $ATTEMPT of $MAX_ATTEMPTS failed. Trying again in a minute (try $next of $MAX_ATTEMPTS)." "repeat" "" "$RUN_URL"
-          sleep 60
+          sleep 5
           gh workflow run sync_peloton_to_garmin.yml -R "${{ github.repository }}" --ref "${{ github.ref_name }}" \
             -f attempt="$next" -f workoutsToDownload="$WORKOUTS" \
             || scripts/notify.sh "Peloton sync failed" "Couldn't start the retry. Tap to see what went wrong." "x" "high" "$RUN_URL"
