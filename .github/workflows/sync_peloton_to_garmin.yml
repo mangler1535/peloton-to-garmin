@@ -128,6 +128,8 @@ jobs:
         SERVICE_TICKET: ${{ github.event.inputs.garminServiceTicket }}
         WORKOUTS: ${{ github.event.inputs.workoutsToDownload || 5 }}
       run: |
+        # Copying the ticket from Safari can pick up spaces, line breaks or quotes; strip them
+        SERVICE_TICKET=$(printf '%s' "$SERVICE_TICKET" | tr -d '[:space:]"' | sed 's/[“”]//g')
         cat > "$P2G_DIR/configuration.local.json" <<EOT
         {
           "App": { "EnablePolling": false, "CheckForUpdates": true, "CloseConsoleOnFinish": true },
