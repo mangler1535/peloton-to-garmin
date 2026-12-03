@@ -291,6 +291,13 @@ def main():
         return 0
 
     garmin = Garmin(TokenStore(args.data))
+    try:  # temporary: list Garmin activity types related to stretching
+        types = garmin._req("GET", "/activity-service/activity/activityTypes") or []
+        log("   stretch types: " + ", ".join(f"{t.get('typeKey')}={t.get('typeId')}" for t in types
+                                             if "stretch" in (t.get("typeKey") or "") or "flex" in (t.get("typeKey") or "")
+                                             or t.get("typeKey") in ("yoga", "strength_training", "cardio", "indoor_cardio")))
+    except Exception as e:  # noqa: BLE001
+        log(f"   stretch types: {e}")
     state = load_state(args.data)
     backups = os.path.join(args.data, "merge_backups")
     os.makedirs(backups, exist_ok=True)
@@ -316,6 +323,8 @@ def main():
                   if abs(gmt_to_unix(a["startTimeGMT"]) - pstart) <= SAME_START_SECONDS
                   and norm(a.get("activityName")) == norm(file_title)]
         title = copies[0]["activityName"] if copies else file_title
+        for a in copies:  # temporary: see which Garmin type Peloton-only uploads get
+            log(f"   type check: {title} -> {(a.get('activityType') or {}).get('typeKey')}")
         rec = state.get(workout_id) or {}
         keeper = rec.get("activity_id") or rec.get("merged_activity_id")
         if keeper not in {a["activityId"] for a in acts}:

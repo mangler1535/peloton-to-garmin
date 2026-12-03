@@ -10,9 +10,9 @@ From Peloton we take:
     wrist estimates indoors), when Peloton has them
   * power (Peloton's Output, in watts), and incline as grade
   * cadence / heart rate only where the device recorded none
-  * the activity type, for Tread, Bike and Row classes (and outdoor runs/walks):
-    whatever the device was set to (e.g. Cardio), the merged activity becomes
-    Treadmill Running, Indoor Cycling, Indoor Rowing, etc.
+  * the activity type: whatever the device was set to (e.g. Cardio or Yoga), the
+    merged activity becomes Peloton's type (Treadmill Running, Indoor Cycling,
+    Indoor Rowing, Strength, Stretching, ...)
   * calories, for Bike and Row classes only (Peloton's are based on measured
     power there); every other class keeps the device's heart-rate-based calories
 """
@@ -190,12 +190,12 @@ def merge(dfit, pfit):
 
 
 def _use_peloton_activity_type(dfit, p_session):
-    """Tread/Bike/Row (and outdoor run/walk) classes take Peloton's activity type."""
+    """The merged activity always takes Peloton's activity type."""
     if p_session is None:
         return
     sport = p_session.get(SPORT)
-    if sport not in (RUNNING, CYCLING, WALKING, ROWING):
-        return  # strength, yoga, etc.: keep what the device was set to
+    if sport is None:
+        return
     sub = p_session.get(SUB_SPORT, 0)
     if sport == ROWING and sub == 0:
         sub = INDOOR_ROWING  # the Peloton Row is always indoors
