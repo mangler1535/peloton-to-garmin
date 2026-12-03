@@ -10,6 +10,9 @@ From Peloton we take:
     wrist estimates indoors), when Peloton has them
   * power (Peloton's Output, in watts), and incline as grade
   * cadence / heart rate only where the device recorded none
+  * the activity type, for Tread, Bike and Row classes (and outdoor runs/walks):
+    whatever the device was set to (e.g. Cardio), the merged activity becomes
+    Treadmill Running, Indoor Cycling, Indoor Rowing, etc.
   * calories, for Bike and Row classes only (Peloton's are based on measured
     power there); every other class keeps the device's heart-rate-based calories
 """
@@ -19,7 +22,11 @@ from fitkit import (FitFile, FILE_ID, SESSION, LAP, RECORD, EVENT, ACTIVITY,
 # Record fields
 R_HR, R_CAD, R_DIST, R_SPEED, R_POWER, R_GRADE, R_ESPEED = 3, 4, 5, 6, 7, 9, 73
 CALORIES, SPORT = 11, 5          # same field numbers in session and lap
-CYCLING, ROWING = 2, 15          # FIT sport values P2G uses for Bike and Row classes
+RUNNING, CYCLING, WALKING, ROWING = 1, 2, 11, 15   # FIT sport values
+INDOOR_ROWING = 14                                  # FIT sub_sport
+SUB_SPORT = 6                                       # session sub_sport
+LAP_SPORT, LAP_SUB_SPORT = 25, 39
+SPORT_MSG = 12                                      # 'sport' message: sport 0, sub_sport 1, name 3
 # Session / lap field numbers (they differ between the two messages)
 S = dict(start=2, elapsed=7, timer=8, dist=9, avg_speed=14, max_speed=15,
          avg_power=20, max_power=21, e_avg_speed=124, e_max_speed=125)
@@ -178,7 +185,30 @@ def merge(dfit, pfit):
         final.append(m)
     dfit.messages = final
     _use_peloton_calories(dfit, p_session)
+    _use_peloton_activity_type(dfit, p_session)
     return dfit
+
+
+def _use_peloton_activity_type(dfit, p_session):
+    """Tread/Bike/Row (and outdoor run/walk) classes take Peloton's activity type."""
+    if p_session is None:
+        return
+    sport = p_session.get(SPORT)
+    if sport not in (RUNNING, CYCLING, WALKING, ROWING):
+        return  # strength, yoga, etc.: keep what the device was set to
+    sub = p_session.get(SUB_SPORT, 0)
+    if sport == ROWING and sub == 0:
+        sub = INDOOR_ROWING  # the Peloton Row is always indoors
+    for m in dfit.of(SESSION):
+        m.set(SPORT, sport, 0x00)
+        m.set(SUB_SPORT, sub, 0x00)
+    for m in dfit.of(LAP):
+        m.set(LAP_SPORT, sport, 0x00)
+        m.set(LAP_SUB_SPORT, sub, 0x00)
+    for m in dfit.of(SPORT_MSG):
+        m.set(0, sport, 0x00)
+        m.set(1, sub, 0x00)
+        m.fields = [f for f in m.fields if f[0] != 3]  # drop the device's name ("Cardio")
 
 
 def _use_peloton_calories(dfit, p_session):
